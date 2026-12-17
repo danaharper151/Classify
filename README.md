@@ -301,10 +301,10 @@ val mutableBitmap = if (bitmap.config != Bitmap.Config.ARGB_8888) {
 1. **Extraction**: Unzip from Google Drive to Colab local storage (faster I/O than Drive mounting)
 2. **Path Resolution**: Map image IDs to file paths across two archive parts
 3. **Class Mapping**: Binary label assignment based on diagnosis codes
-4. **Balancing**: Hybrid under/oversampling to 8,000 per class
-5. **Stratified Split**: 80/20 train/validation maintaining class balance
-6. **Augmentation**: On-the-fly transformations during training
-7. **Normalization**: Pixel values scaled to [0, 1] range
+4. **Stratified Split**: 80/20 train/validation maintaining class balance
+5. **Balancing**: Hybrid under/oversampling to 8,000 per class 
+7. **Augmentation**: On-the-fly transformations during training
+8. **Normalization**: Pixel values scaled to [0, 1] range
 
 ### Training Configuration (v2.0)
 
