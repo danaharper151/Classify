@@ -1,32 +1,189 @@
-
 # Classify
-## Medical Image Classification: Deep Learning on Android
+## Skin Lesion Image Classification: Deep Learning on Android
 
-> **Production-ready mobile deep learning application demonstrating end-to-end ML engineering: from handling severe class imbalance and model optimization to mobile deployment with TensorFlow Lite.**
+> **An Android app and a reproducible training pipeline that classify dermatoscopic images as benign or malignant. Built to demonstrate the full machine learning workflow: leakage-free data splitting, transfer learning and fine-tuning, controlled experiments, honest evaluation with confidence intervals, and on-device deployment with TensorFlow Lite.**
 
 [![Android](https://img.shields.io/badge/Platform-Android-green.svg)](https://developer.android.com/)
 [![Kotlin](https://img.shields.io/badge/Language-Kotlin-purple.svg)](https://kotlinlang.org/)
 [![TensorFlow](https://img.shields.io/badge/Framework-TensorFlow-orange.svg)](https://www.tensorflow.org/)
-[![License](https://img.shields.io/badge/License-Educational-blue.svg)]()
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+> **Not a medical device.** Classify is a portfolio project that demonstrates machine learning and software engineering skills. It is not clinically validated and must not be used to make decisions about anyone's health. See the [disclaimer](#license--disclaimer).
 
 ## Overview
 
-A high-performance binary image classifier for dermatoscopic images, achieving **91.2% recall** in malignant lesion detection. This project demonstrates complete machine learning engineering workflow: dataset curation and balancing, transfer learning implementation, iterative model optimization, and production deployment on resource-constrained mobile devices.
+Classify runs a MobileNetV3-Large classifier on the phone, trained on the HAM10000 dataset of 10,015 dermatoscopic images. On a held-out test set of 1,502 images, which the model never saw during training or tuning, it reaches:
 
-**Technical Achievement**: Improved model performance through systematic experimentation—increasing recall from 78.5% to 91.2% (+12.7pp) through strategic dataset balancing, hyperparameter optimization, and data augmentation techniques.
+| Test set: 1,502 images, 290 malignant | Result (95% CI) |
+|---|---|
+| **AUC** | **0.902** (0.880–0.922) |
+| Recall (sensitivity), at the app's 0.5 cutoff | 82.8% (77.4–87.7%) |
+| Specificity, at the app's 0.5 cutoff | 81.1% (78.3–83.9%) |
+| Improvement in AUC over the original training recipe | +0.047 (+0.026 to +0.067) |
 
-**Research Focus**: Addressed severe class imbalance (5:1 benign-to-malignant ratio) in medical imaging through multiple approaches: synthetic minority oversampling, majority class undersampling, and weighted loss functions. Conducted comparative analysis of augmentation strategies (pre-computed vs. on-the-fly) to optimize training stability and generalization.
+Confidence intervals come from a bootstrap that resamples whole lesions (2,000 samples).
+
+**What the project shows:** an earlier version (v2.0) reported 91.2% recall. A review before publishing the training notebooks found that its validation set overlapped with its training set. Those results were withdrawn, the pipeline was rebuilt so that kind of error cannot recur, and everything was measured again. That process is documented below, under [Data leak found and fixed](#data-leak-found-and-fixed).
 
 ---
-## Installation & Setup  
 
-### Prerequisites   
-**For Android Development**:  
-- Android Studio Arctic Fox or later
-- Android SDK 24+ (minimum), SDK 34 (target)
-- Physical Android device or emulator
-- 2GB+ RAM on target device
-#### 1. Clone Repository
+## Data Leak Found and Fixed
+
+### What happened
+With the labels used at the time, HAM10000 had about five benign images for every malignant one. To balance the classes, the v2.0 notebook repeated each malignant image about five times, **then** split the images 80/20 into training and validation. The split treated each copy as a separate image, so most malignant images ended up on both sides.
+
+### How it was found
+Recreating the v2.0 split with its own code and random seed, then counting the validation images that also appeared in training, showed the overlap: **1,615 of the 1,620 malignant validation images (99.7%)**. Benign images were never copied, so the leak mainly inflated recall, which is measured on malignant images only.
+
+### How much it mattered
+The same notebook was retrained with only the order changed: split first, then copy malignant images within the training set. Both runs use the original labels and a 50/50 validation set:
+
+| Same notebook, same settings | AUC | Recall | Precision |
+|---|---|---|---|
+| Copies made before the split (leak) | 0.939 | 94.3% | 81.0% |
+| Copies made after the split (fixed) | 0.859 | 84.7% | 76.2% |
+
+The leak added about 8 points of AUC and 10 points of recall.
+
+### What changed
+The v3.0 pipeline is built so that no image, and no lesion, can be on both sides of a split:
+
+1. **Split by lesion.** HAM10000 contains 10,015 images of 7,470 lesions; some lesions were photographed several times. All photos of a lesion go to the same group, which avoids a second, quieter leak.
+2. **Split once, before anything else.** The split is saved with a fingerprint (a hash of every image's group and label), and each notebook checks the fingerprint before it runs.
+3. **Balance and augment the training images only.**
+4. **Set the rules before seeing results.** The metric, the bar for keeping a change and the way the winner is chosen are written at the top of the experiments notebook.
+5. **Use the test set once.** The test images are not loaded until the final notebook, after every choice has been made.
+6. **Report uncertainty.** Every test result has a 95% confidence interval from a bootstrap that resamples whole lesions.
+
+A second bug turned up during the rebuild: the earlier notebooks fed MobileNetV2 pixel values from 0 to 1, but the network was pre-trained on values from −1 to 1. Fixing it raised validation AUC by 0.011.
+
+---
+
+## Results
+
+### Experiments (validation set)
+Each change was tested on top of the best setup so far and kept only if it raised validation AUC by more than 0.003. Class weights were the one exception: they were kept if they scored within 0.003 of copying images, because they train on about 40% fewer images per epoch.
+
+| Run | Change | Validation AUC | Kept |
+|---|---|---|---|
+| 0 | Original v2.0 settings on the new split | 0.877 | Baseline |
+| 1 | Correct pixel scaling | 0.888 | Yes |
+| 2 | Class weights instead of copied images | 0.887 | Yes (tie rule) |
+| 3a | Fine-tune the last third of the base network | **0.902** | Yes |
+| 3b | Fine-tune every layer | 0.900 | No |
+| 4 | Stronger augmentation | 0.902 | No |
+| 5a | MobileNetV3-Large | **0.914** | Yes |
+| 5b | EfficientNetV2-B0 | 0.904 | No |
+| 6a | Lower learning rate | 0.884 | No |
+| 6b | Less dropout | 0.911 | No |
+
+The two best setups were each repeated with two more random seeds. MobileNetV3-Large averaged **0.911** (0.909–0.914), against 0.907 (0.904–0.911) for the same model with less dropout, so it was chosen for the final test. Seed-to-seed variation was about 0.004, roughly the size of the 0.003 bar, so the larger gains (scaling, fine-tuning, the model change) are the ones to trust. Stronger augmentation was tested only on MobileNetV2.
+
+### Final test
+Validation scores are optimistic because the model was chosen from 14 runs on those images. The test set gives the fair estimate.
+
+| Test set (1,502 images, 290 malignant) | Final model | Original recipe (run 0) | Difference |
+|---|---|---|---|
+| **AUC** | **0.902** (0.880–0.922) | 0.855 (0.829–0.882) | **+0.047** (+0.026 to +0.067) |
+| Recall at cutoff 0.5 | 82.8% (77.4–87.7%) | 83.4% (78.1–88.4%) | −0.7 (−5.7 to +4.4) |
+| Specificity at cutoff 0.5 | 81.1% (78.3–83.9%) | 70.3% (67.2–73.4%) | **+10.8** (+8.1 to +13.3) |
+| Precision at cutoff 0.5 | 51.2% (46.6–56.0%) | 40.2% (36.7–44.0%) | +11.0 (+7.8 to +14.2) |
+
+Both models catch about the same share of malignant lesions; **the improvement is in false alarms**, which fell by about a third. The three random seeds of the final model scored 0.902, 0.901 and 0.902 on the test set.
+
+Confusion matrix at the app's cutoff (0.5):
+
+|  | Predicted benign | Predicted malignant |
+|---|---|---|
+| **Actually benign** (1,212) | 983 | 229 |
+| **Actually malignant** (290) | 50 | 240 |
+
+Precision depends on how common malignant lesions are. In this test set they make up 19.3% of images; in everyday life they are far rarer, so most "malignant" results would be false alarms.
+
+### Results by diagnosis
+The share of each diagnosis that the model called malignant, at a cutoff of 0.359 (chosen on the validation set to catch 90% of malignant images):
+
+| Diagnosis | Type | Test images | Called malignant |
+|---|---|---|---|
+| Actinic keratosis / intraepithelial carcinoma (akiec) | Malignant | 52 | 100% |
+| Basal cell carcinoma (bcc) | Malignant | 71 | 94.4% |
+| Melanoma (mel) | Malignant | 167 | 80.2% |
+| Dermatofibroma (df) | Benign | 20 | 80.0% |
+| Benign keratosis (bkl) | Benign | 167 | 62.9% |
+| Vascular lesion (vasc) | Benign | 21 | 47.6% |
+| Melanocytic nevus (nv) | Benign | 1,004 | 17.7% |
+
+Melanoma, the most dangerous type, is caught least often, and benign keratoses cause most of the false alarms. At this cutoff the model caught 87.2% of malignant test images (82.4–91.6%) at 74.5% specificity. The app keeps the 0.5 cutoff.
+
+### Limitations
+- **One dataset, no external test.** HAM10000 comes from two clinics, in Austria and Australia, and does not represent the full range of skin tones. Published work using a similar leakage-free protocol found a large drop on outside data ([Wen et al., 2026](https://doi.org/10.3390/diagnostics16233912)).
+- **Dermatoscope vs. phone camera.** The model was trained on dermatoscopic images, taken through a magnifying lens with controlled lighting. Ordinary phone photos look different, and the app's accuracy on them is unknown.
+- **Small subgroups.** Some diagnoses have only 20–71 test images, so their percentages are imprecise.
+
+---
+
+## Training Pipeline
+
+The model is trained in three Google Colab notebooks in [`training_notebooks/`](training_notebooks/):
+
+| Notebook | What it does | Hardware |
+|---|---|---|
+| `classify_1_data_preparation.ipynb` | Labels the images, splits them by lesion (70/15/15), resizes them once to 256 × 256 and checks the result | CPU |
+| `classify_2_experiments.ipynb` | Runs the experiments above on the validation set, one change at a time; resumes after a disconnect | T4 GPU |
+| `classify_3_final_test.ipynb` | Scores the chosen model on the test set once, with confidence intervals, and exports `skin_lesion_model.tflite` | CPU or GPU |
+
+### Data split
+
+| Group | Images | Lesions | Malignant |
+|---|---|---|---|
+| Train | 6,981 | 5,229 | 1,356 (19.4%) |
+| Validation | 1,532 | 1,120 | 308 (20.1%) |
+| Test | 1,502 | 1,121 | 290 (19.3%) |
+
+The split was stratified by diagnosis, so each group has its share of the rare types. Split fingerprint: `dec81ba5d2a2`.
+
+### Labels
+- **Malignant (1,954 images):** melanoma (`mel`), basal cell carcinoma (`bcc`), and actinic keratoses / intraepithelial carcinoma (`akiec`), following [Wen et al. (2026)](https://doi.org/10.3390/diagnostics16233912). Earlier versions labeled `akiec` benign.
+- **Benign (8,061 images):** melanocytic nevi (`nv`), benign keratoses (`bkl`), dermatofibroma (`df`) and vascular lesions (`vasc`).
+
+### Final model
+
+```
+Input: 224 × 224 × 3, pixel values 0–1 (as the app sends them)
+    ↓
+Rescaling to 0–255 (built into the model)
+    ↓
+MobileNetV3-Large (ImageNet weights), last 36% of layers fine-tuned,
+batch-normalization statistics kept fixed
+    ↓
+GlobalAveragePooling2D → Dropout(0.4) → Dense(128, ReLU) → Dropout(0.2)
+    ↓
+Dense(1, sigmoid): probability that the lesion is malignant
+```
+
+**Training**
+- **Stage 1:** new layers only, AdamW, learning rate 1e-3, 4 epochs.
+- **Stage 2:** fine-tuning, AdamW, learning rate 1e-5, weight decay 1e-4, up to 30 epochs. Learning rate halved after 3 epochs without improvement; early stopping on validation AUC (patience 6), keeping the best epoch.
+- **Class balance:** class weights in the loss, inversely proportional to class size.
+- **Augmentation (training images only):** rotation ±10°, zoom ±10%, shift ±10%, horizontal flips, applied while resizing the stored 256 × 256 images to 224 × 224.
+- **Other:** batch size 32, mixed precision on a T4 GPU, random seed 42.
+
+### Reproduce the results
+1. Download `HAM10000_metadata.csv`, `HAM10000_images_part_1.zip` and `HAM10000_images_part_2.zip` from [Kaggle](https://www.kaggle.com/kmader/skin-cancer-mnist-ham10000) or the [Harvard Dataverse](https://doi.org/10.7910/DVN/DBW86T), and put them in `MyDrive/HAM10000` on Google Drive.
+2. Run the three notebooks in order with **Runtime > Run all**.
+3. Copy `classify_v3/final/skin_lesion_model.tflite` from Drive to `app/src/main/assets/`, then rebuild the app.
+
+GPU training is not bit-for-bit deterministic, so expect small differences in the third decimal place.
+
+---
+
+## Installation & Setup
+
+### Prerequisites
+- Android Studio (current version)
+- Android device or emulator running Android 7.0 (API 24) or later
+
+#### 1. Clone the repository
 ```bash
 git clone https://github.com/danaharper151/Classify.git
 cd Classify
@@ -34,39 +191,34 @@ cd Classify
 
 #### 2. Open in Android Studio
 ```
-File → Open → Select Classify folder
+File → Open → select the Classify folder
 Wait for Gradle sync to complete
 ```
 
-#### 3. Build & Run
+#### 3. Build and run
 ```
-Build → Clean Project
-Build → Rebuild Project
-Run → Select device → Click Run
+Run → select a device → Run
 ```
-
-The app will install and launch on your device. 
 
 ---
 
 ## Usage
 
-### Taking a Photo
-1. Launch app → Tap **"Take Photo"**
+### Taking a photo
+1. Tap **"Take Photo"**
 2. Grant camera permission (first time only)
-3. Capture image of skin lesion
-4. View classification result with confidence score
+3. Photograph the lesion
+4. View the result
 
-### Using Gallery Images
+### Using a gallery image
 1. Tap **"From Gallery"**
-2. Select image from device storage
-3. View instant classification
+2. Choose an image
+3. View the result
 
-### Interpreting Results
-- **Prediction**: Benign (green) or Malignant (red)
-- **Confidence**: Model's certainty (0-100%)
-- **Color Coding**: Visual indicator of classification
-- **Disclaimer**: Reminder this is educational only
+### Reading the result
+- **Result:** Benign (green) or Malignant (red), using a cutoff of 0.5
+- **Confidence:** the model's score for the result shown. It is not a calibrated probability.
+- **Reminder:** the app shows that it is for educational use only
 
 ---
 
@@ -75,290 +227,78 @@ The app will install and launch on your device.
   <img src="images/classifymalignantscreen.jpg" alt="Result Screen: Malignant" width="200" style="margin: 10px;"/>
   <img src="images/classifybenignscreen.jpg" alt="Result Screen: Benign" width="200" style="margin: 10px;"/>
   <img src="images/classifyhomescreen.jpg" alt="Home Screen" width="200" style="margin: 10px;"/>
-   
-</p>  
+</p>
 
 ---
 
+## App Architecture
 
-## Technical Skills Demonstrated
+**Structure**
+- `MainActivity.kt`: user interface, camera and gallery input, and displaying results
+- `SkinLesionClassifier.kt`: loads the TensorFlow Lite model, prepares images and runs inference
 
-### Machine Learning & Deep Learning
-- **Transfer Learning**: Fine-tuned MobileNetV2 (ImageNet pre-trained) on domain-specific medical imaging dataset
-- **Class Imbalance Handling**: Implemented and compared multiple techniques (SMOTE-inspired augmentation, class weights, stratified sampling)
-- **Model Optimization**: Systematic hyperparameter tuning (learning rate scheduling, batch size optimization, regularization)
-- **Performance Analysis**: Multi-metric evaluation (accuracy, precision, recall, F1, AUC-ROC) with emphasis on recall for medical screening
-- **Data Augmentation**: Experimented with rotation, translation, zoom, and flip transformations; compared fixed vs. stochastic augmentation
+**Image input**
+- Camera and gallery through Android's Activity Result APIs (`TakePicture`, `GetContent`)
+- Images decoded with `ImageDecoder` and converted to ARGB_8888 when needed, so camera photos and gallery images in different formats are read the same way
 
-### Software Engineering
-- **Mobile Development**: Native Android application in Kotlin with Material Design UI/UX
-- **Architecture**: Clean separation of concerns (UI, business logic, ML inference)
-- **Error Handling**: Robust bitmap processing with fallback mechanisms for various image formats
-- **Performance**: <200ms inference latency through TFLite optimization and efficient preprocessing
-- **Version Control**: Git workflow with semantic versioning and detailed commit history
+**Inference**
+- TensorFlow Lite 2.14.0, 4 interpreter threads
+- Each image is resized to 224 × 224 and its RGB values scaled to 0–1
+- Inference runs on a background thread, with results posted back to the UI thread
 
-### Research & Experimentation
-- **A/B Testing**: Compared model architectures and training strategies with quantified results
-- **Iterative Development**: v1.0 baseline → v2.0 optimized (documented 11.2% accuracy improvement)
-- **Documentation**: Comprehensive technical documentation of methodology, results, and design decisions
-- **Reproducibility**: Complete training notebooks with hyperparameter configurations and random seeds
+**Model file**
+- `app/src/main/assets/skin_lesion_model.tflite`: 11.8 MB, 32-bit float weights (not quantized)
+- Before release, its scores were checked against the Keras model on 50 test images; the largest difference was 0.000005
 
-
-
----
-
-## Architecture & Implementation
-
-### Deep Learning Pipeline
-
-```
-Input Pipeline → Transfer Learning → Mobile Deployment
-     ↓                  ↓                    ↓
-  HAM10000          MobileNetV2         TensorFlow Lite
-  16,000 images     Fine-tuning         9MB model
-  224×224×3         Frozen base         <200ms inference
-  Balanced 50/50    Custom head         On-device ML
-```
-
-**Model Architecture**:
-```
-MobileNetV2 (ImageNet weights, frozen) 
-    ↓
-GlobalAveragePooling2D
-    ↓
-Dropout(0.3) + Dense(128, ReLU) + Dropout(0.2)
-    ↓
-Dense(1, Sigmoid) → Binary Classification
-```
-  
-**Training Strategy**:
-- **Optimizer**: Adam with learning rate 0.0005 and ReduceLROnPlateau scheduling
-- **Regularization**: Dropout (0.3, 0.2), L2 weight decay, early stopping (patience=5)
-- **Data Augmentation**: Rotation (±20°), translation (±20%), zoom (±20%), horizontal/vertical flips
-- **Batch Size**: 64 (optimized for GPU memory and gradient stability)
-- **Epochs**: 50 with early stopping (typically converges in 30-35 epochs)
-
-### Mobile Application Stack
-
-**Frontend**:
-- Kotlin with Android SDK (API 24+ compatibility, targeting API 34)
-- Material Components for modern UI/UX
-- CameraX for camera integration (lifecycle-aware)
-- Glide for efficient image loading and caching
-
-**ML Inference**:
-- TensorFlow Lite 2.14.0 with hardware acceleration
-- Custom preprocessing pipeline: ARGB_8888 conversion → resize → normalization
-- Thread-based async inference to maintain UI responsiveness
-
-**Error Handling**:
-- Bitmap format compatibility layer (handles JPEG, PNG, WebP)
-- Graceful degradation for unsupported image formats
-- Model loading failure recovery with user feedback
-
----
-
-## Training Your Own Model
-
-### Download Dataset
-1. Visit [Kaggle HAM10000](https://www.kaggle.com/kmader/skin-cancer-mnist-ham10000)
-2. Download:
-   - `HAM10000_metadata.csv`
-   - `HAM10000_images_part_1.zip`
-   - `HAM10000_images_part_2.zip`
-3. Upload to Google Drive
-
-### Train in Google Colab
-1. Open a new Colab notebook
-2. Enable GPU: Runtime → Change runtime type → GPU (T4)
-3. Mount Google Drive and extract dataset
-4. Use the training configuration above
-5. Expected training time: ~1-2 hours with GPU
-
-### Deploy to App
-1. Download your trained model as a `.tflite` from Colab
-2. Rename to `skin_lesion_model.tflite`
-3. Replace in `app/src/main/assets/`
-4. Clean and rebuild project
-5. Run on device
-
----
-
-## Performance Metrics
-
-### Model Performance (v2.0)
-
-| Metric | Value | Interpretation |
-|--------|-------|----------------|
-| **Accuracy** | 86.8% | Overall classification correctness |
-| **Recall (Sensitivity)** | **91.2%** | Catches 91.2% of malignant cases (critical for screening) |
-| **Precision** | 83.8% | 83.8% of malignant predictions are correct |
-| **F1 Score** | 0.873 | Harmonic mean of precision and recall |
-| **AUC-ROC** | 0.943 | Excellent discrimination between classes |
-| **Specificity** | 82.4% | Correctly identifies 82.4% of benign cases |
-
-### Performance Improvements (v1.0 → v2.0)
-
-| Metric | v1.0 | v2.0 | Δ | Method |
-|--------|------|------|---|--------|
-| Accuracy | 75.6% | 86.8% | **+11.2pp** | Dataset scaling, hyperparameter tuning |
-| Recall | 78.5% | 91.2% | **+12.7pp** | 4x malignant augmentation, balanced sampling |
-| Precision | 74.1% | 83.8% | **+9.7pp** | Improved model capacity, regularization |
-| AUC | 0.826 | 0.943 | **+11.7pp** | Better class separation through balanced training |
-
-**Key Insight**: Recall improvement critical for medical screening—reducing false negatives (missed malignant cases) from 21.5% to 8.8%.
-
-### System Performance
-
-- **Model Size**: 9.08 MB (TFLite optimized, quantization-aware training)
-- **Inference Time**: 150-200ms on mid-range Android devices
-- **Memory Footprint**: ~50 MB during inference
-- **Startup Time**: <1 second (model loading + initialization)
-- **Supported Formats**: JPEG, PNG, WebP with automatic format conversion
+The pixel scaling for MobileNetV3 is built into the model, so the app's preprocessing did not change when the model did: any model that takes 224 × 224 images with values from 0 to 1 can replace it.
 
 ---
 
 ## Technical Challenges & Solutions
 
-### Challenge 1: Severe Class Imbalance (5:1 ratio)
+### Challenge 1: Data leakage in the evaluation
+**Problem:** the v2.0 validation set overlapped with its training set (see [above](#data-leak-found-and-fixed)), so its results could not be trusted.
 
-**Problem**: Original HAM10000 dataset contains 8,388 benign vs. 1,627 malignant cases. Standard training heavily biases toward majority class.
+**Solution:** lesion-level splitting before any balancing, a saved split checked by fingerprint, decision rules written before running experiments, and a test set used once.
 
-**Solutions Implemented**:
-1. **Hybrid Sampling**: Undersample benign (8,000) + oversample malignant with augmentation (8,000) → balanced 16,000 images
-2. **Weighted Loss** (v1.0): Applied class weights inversely proportional to frequency
-3. **Stratified Splitting**: Maintained 50/50 class distribution in train/validation sets
+**Result:** results that can be defended, with confidence intervals. AUC on unseen lesions is 0.902.
 
-**Result**: Eliminated majority class bias, improved minority class recall from 78.5% → 91.2%.
+### Challenge 2: Class imbalance (about 4:1 benign to malignant)
+**Problem:** a model trained on imbalanced data tends to call everything benign.
 
----
+**Solutions compared:** copying malignant training images vs. weighting the loss by class.
 
-### Challenge 2: Augmentation Strategy Optimization
+**Result:** the two tied on validation AUC (0.888 vs. 0.887). Class weights were kept because each epoch trains on about 40% fewer images.
 
-**Problem**: Aggressive on-the-fly augmentation caused training instability (high epoch-to-epoch variance).
+### Challenge 3: Wrong input scaling for the pre-trained network
+**Problem:** the pre-trained network expects pixel values in a specific range, which the earlier notebooks did not supply.
 
-**Solutions Tested**:
-1. **Pre-computed Augmentation**: Generate fixed augmented dataset before training
-   - **Pros**: Stable learning curves, reproducible results
-   - **Cons**: Reduced variability, larger storage requirements
-   
-2. **Light On-the-fly Augmentation**: Reduced transformation intensity (rotation ±10° vs. ±20°)
-   - **Pros**: More variability, better generalization
-   - **Cons**: Still some training noise
-   
-3. **Hybrid Approach** (selected): On-the-fly with moderate parameters + early stopping
-   - **Result**: Balanced stability and generalization (chosen for v2.0)
+**Solution:** a rescaling layer inside the model, which fixes the range without changing the app's code.
 
-**Methodology**: Conducted controlled experiments with fixed hyperparameters, compared validation curves.
+**Result:** validation AUC +0.011.
+
+### Challenge 4: Limited GPU time on Colab
+**Problem:** Colab sessions are limited and can disconnect.
+
+**Solutions:** images resized once and stored as a single file; images held in memory during training; each finished run saved to Drive, so a rerun continues where it stopped; the final notebook loads saved weights instead of retraining.
+
+**Result:** all 14 experiments ran on a Colab T4 GPU, each in about 4–20 minutes.
 
 ---
 
-### Challenge 3: Mobile Deployment Constraints
+## Technical Skills Demonstrated
 
-**Problem**: Full Keras model (50+ MB) too large for mobile; standard inference too slow (500+ ms).
+### Machine learning
+- Transfer learning and two-stage fine-tuning of pre-trained CNNs (MobileNetV2, MobileNetV3-Large, EfficientNetV2-B0)
+- Leakage-free evaluation design: grouped splitting, pre-set decision rules, a held-out test set used once
+- Class-imbalance handling, data augmentation and hyperparameter tuning, tested one change at a time
+- Statistical evaluation: ROC analysis, cutoff selection on validation data, and cluster bootstrap confidence intervals
 
-**Solutions**:
-1. **Model Compression**: TFLite conversion with post-training quantization → 9 MB
-2. **Preprocessing Optimization**: Bitmap format conversion in Kotlin (avoid Python interop overhead)
-3. **Threading**: Asynchronous inference on background thread with UI callbacks
-4. **Batch Size 1**: Optimized for single-image inference latency
-
-**Result**: 3× size reduction, 2.5× latency improvement while maintaining accuracy.
-
----
-
-### Challenge 4: Cross-Format Image Compatibility
-
-**Problem**: Android devices produce images in various formats (JPEG, PNG, HEIC); direct pixel access fails on some formats.
-
-**Solution**: Implemented adaptive bitmap processing:
-```kotlin
-// Ensure ARGB_8888 format for consistent pixel access
-val mutableBitmap = if (bitmap.config != Bitmap.Config.ARGB_8888) {
-    bitmap.copy(Bitmap.Config.ARGB_8888, true)
-} else {
-    bitmap
-}
-```
-
-**Result**: 100% compatibility across image sources (camera, gallery, various manufacturers).
-
----
-
-## Dataset & Methodology
-
-### HAM10000 Dataset
-- **Source**: Harvard Dataverse - Human Against Machine with 10,000 training images
-- **Total Images**: 10,015 dermatoscopic images (after cleaning)
-- **Resolution**: Variable (resized to 224×224 for model input)
-- **Classes (Original)**: 7 lesion types (nv, mel, bkl, bcc, akiec, vasc, df)
-- **Binary Mapping**: 
-  - **Malignant** (1): melanoma (mel), basal cell carcinoma (bcc) — 1,627 images
-  - **Benign** (0): all other types — 8,388 images
-
-### Data Preprocessing Pipeline
-
-1. **Extraction**: Unzip from Google Drive to Colab local storage (faster I/O than Drive mounting)
-2. **Path Resolution**: Map image IDs to file paths across two archive parts
-3. **Class Mapping**: Binary label assignment based on diagnosis codes
-4. **Stratified Split**: 80/20 train/validation maintaining class balance
-5. **Balancing**: Hybrid under/oversampling to 8,000 per class 
-7. **Augmentation**: On-the-fly transformations during training
-8. **Normalization**: Pixel values scaled to [0, 1] range
-
-### Training Configuration (v2.0)
-
-```python
-# Hyperparameters
-IMG_SIZE = 224
-BATCH_SIZE = 64
-EPOCHS = 50
-LEARNING_RATE = 0.0005
-
-# Optimizer
-optimizer = Adam(learning_rate=0.0005)
-
-# Loss & Metrics
-loss = BinaryCrossentropy()
-metrics = ['accuracy', AUC(name='auc'), Precision(), Recall()]
-
-# Callbacks
-callbacks = [
-    EarlyStopping(monitor='val_loss', patience=5, restore_best_weights=True),
-    ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=3, min_lr=1e-7)
-]
-
-# Data Augmentation
-augmentation = ImageDataGenerator(
-    rotation_range=20,
-    width_shift_range=0.2,
-    height_shift_range=0.2,
-    horizontal_flip=True,
-    vertical_flip=True,
-    zoom_range=0.2,
-    fill_mode='nearest'
-)
-```
-
-### Experimental Methodology
-
-**Baseline Establishment** (v1.0):
-- 4,000 images per class (balanced)
-- Batch size: 32, Epochs: 30, LR: 0.0001
-- Result: 75.6% accuracy, 78.5% recall
-
-**Systematic Optimization** (v2.0):
-- **Dataset scaling**: 4,000 → 8,000 per class (+100%)
-- **Batch size tuning**: 32 → 64 (improved gradient estimates)
-- **Learning rate**: 0.0001 → 0.0005 (faster convergence)
-- **Epoch extension**: 30 → 50 (with early stopping)
-- **Result**: 86.8% accuracy (+11.2pp), 91.2% recall (+12.7pp)
-
-**Validation Protocol**:
-- Held-out validation set (never seen during training)
-- Stratified sampling ensures representative evaluation
-- Multiple metrics for comprehensive assessment
-- Confusion matrix analysis for error pattern identification
+### Software engineering
+- Native Android app in Kotlin with on-device inference through TensorFlow Lite
+- A stable model interface, so the model can be replaced without changing app code
+- Reproducible, restartable training notebooks with automated checks
+- Version control and a documented release history
 
 ---
 
@@ -367,234 +307,112 @@ augmentation = ImageDataGenerator(
 ```
 Classify/
 ├── app/
-│   ├── src/
-│   │   ├── main/
-│   │   │   ├── java/com/example/classify/
-│   │   │   │   ├── MainActivity.kt              # UI logic, user interaction
-│   │   │   │   └── SkinLesionClassifier.kt      # TFLite inference wrapper
-│   │   │   ├── res/
-│   │   │   │   ├── layout/
-│   │   │   │   │   └── activity_main.xml        # Material Design UI
-│   │   │   │   ├── values/
-│   │   │   │   │   ├── colors.xml               # App color scheme
-│   │   │   │   │   └── strings.xml              # String resources
-│   │   │   │   ├── mipmap-*/                    # App icons (adaptive)
-│   │   │   │   └── xml/
-│   │   │   │       └── file_paths.xml           # FileProvider config
-│   │   │   ├── assets/
-│   │   │   │   └── skin_lesion_model.tflite    # Trained model (9 MB)
-│   │   │   └── AndroidManifest.xml              # App configuration
-│   │   └── test/                                # Unit tests
-│   └── build.gradle.kts                         # Dependencies, build config
+│   ├── src/main/
+│   │   ├── java/com/example/classify/
+│   │   │   ├── MainActivity.kt              # UI, camera and gallery input
+│   │   │   └── SkinLesionClassifier.kt      # TFLite inference
+│   │   ├── res/                             # Layouts, strings, colors, icons
+│   │   ├── assets/
+│   │   │   └── skin_lesion_model.tflite     # Trained model (11.8 MB)
+│   │   └── AndroidManifest.xml
+│   └── build.gradle.kts
+├── training_notebooks/
+│   ├── classify_1_data_preparation.ipynb
+│   ├── classify_2_experiments.ipynb
+│   └── classify_3_final_test.ipynb
+├── images/                                  # Screenshots
 ├── gradle/
-│   └── libs.versions.toml                       # Dependency version catalog
-├── training_notebooks/                          # Jupyter notebooks for model development
-│   ├── train_balanced_dataset.ipynb             # v2.0 training (recommended)
-│   ├── train_precomputed_augmentation.ipynb     # Fixed augmentation experiment
-│   └── train_light_augmentation.ipynb           # Light on-the-fly augmentation
-├── .gitignore
+├── LICENSE
 └── README.md
 ```
 
 ---
 
+## Version History
 
-
-
-
-## Technical Details
-
-### Model Training Insights
-
-**Transfer Learning Strategy**:
-- **Why MobileNetV2**: Designed for mobile (efficient depth-wise separable convolutions), strong ImageNet performance, good generalization to medical imaging
-- **Frozen Base**: 153 layers frozen (ImageNet features retained)
-- **Custom Head**: 3 layers trainable (domain adaptation)
-- **Total Parameters**: ~3.5M (base) + 130K (head) = ~3.6M
-- **Trainable Parameters**: 130K (3.6% of total)
-
-**Why This Approach Works**:
-1. **Low-level features transfer**: Edges, textures, shapes learned on ImageNet generalize to skin lesions
-2. **Data efficiency**: Requires less medical imaging data (leverages ImageNet pre-training)
-3. **Regularization**: Frozen base acts as regularizer, prevents overfitting on small medical dataset
-
-**Confusion Matrix Analysis** (v2.0, Validation Set):
-
-|                | Predicted Benign | Predicted Malignant |
-|----------------|------------------|---------------------|
-| **Actual Benign** | 1,389 (86.8%) | 211 (13.2%) |
-| **Actual Malignant** | 141 (8.8%) | 1,459 (91.2%) |
-
-**Clinical Interpretation**:
-- **True Positives**: 1,459 (malignant correctly identified)
-- **False Negatives**: 141 (malignant missed) — **Critical metric for screening**
-- **False Positives**: 211 (benign flagged as malignant) — Acceptable for conservative screening
-- **True Negatives**: 1,389 (benign correctly identified)
-
-**Trade-off**: Optimized for high recall (minimize missed cancers) at cost of moderate precision (some false alarms). Appropriate for screening context where false positives can be resolved with dermatologist consultation.
-
-### Mobile Optimization Techniques
-
-**1. Model Quantization**:
-```python
-converter = tf.lite.TFLiteConverter.from_keras_model(model)
-converter.optimizations = [tf.lite.Optimize.DEFAULT]  # Post-training quantization
-tflite_model = converter.convert()
-```
-- Float32 → Int8 for weights
-- ~50% size reduction (18 MB → 9 MB)
-- Minimal accuracy loss (<0.5%)
-
-**2. Preprocessing Optimization**:
-- Native Kotlin bitmap operations (avoid JNI overhead)
-- Lazy initialization of interpreter
-- Reusable ByteBuffer allocation
-
-**3. Threading Strategy**:
-```kotlin
-Thread {
-    val result = classifier.classify(bitmap)
-    runOnUiThread { displayResult(result) }
-}.start()
-```
-- Inference on background thread
-- UI remains responsive during classification
-- Progress indicator provides user feedback
-
-### Android Architecture
-
-**Design Pattern**: Model-View (simplified MVVM)
-- **Model**: `SkinLesionClassifier` (TFLite wrapper, business logic)
-- **View**: `activity_main.xml` (UI declaration)
-- **ViewModel** (implicit): `MainActivity` (mediates between View and Model)
-
-**Why This Architecture**:
-- Separation of concerns (UI ↔ ML inference)
-- Testable (classifier can be unit tested independently)
-- Maintainable (UI changes don't affect ML logic)
-- Scalable (easy to add features like history, batch processing)
-
-
----
-
-## Research Contributions
-
-This project demonstrates:
-
-1. **Practical Class Imbalance Solutions**: Empirical comparison of undersampling, oversampling, and weighted loss in medical imaging context
-
-2. **Augmentation Strategy Analysis**: Quantified impact of pre-computed vs. on-the-fly augmentation on model stability and generalization
-
-3. **Transfer Learning for Medical Imaging**: Validated that ImageNet pre-training effectively transfers to dermatoscopic imaging
-
-4. **Mobile ML Best Practices**: Demonstrated production-ready deployment of deep learning models on resource-constrained devices
-
-5. **Iterative Optimization Methodology**: Systematic approach to hyperparameter tuning with quantified improvements at each stage
+| Version | Model | Evaluation | Result |
+|---|---|---|---|
+| **3.0** (Dec 2026) | MobileNetV3-Large, fine-tuned | Lesion-level split, held-out test set, 95% CIs | Test AUC 0.902 |
+| 2.0 (Mar 2026) | MobileNetV2, frozen base | Malignant images copied before the split | **Withdrawn**: validation set overlapped with training |
+| 1.0 | MobileNetV2, frozen base, undersampled | Image-level split | Recall 78.5%; not comparable with v3.0 (different split and labels) |
 
 ---
 
 ## Technologies & Tools
 
-### Machine Learning
-- **Framework**: TensorFlow 2.x, Keras
-- **Model**: MobileNetV2 (transfer learning)
-- **Deployment**: TensorFlow Lite
-- **Platform**: Google Colab (T4 GPU)
+### Machine learning
+- TensorFlow and Keras 3, TensorFlow Lite
+- scikit-learn (metrics, splitting), pandas, NumPy, Matplotlib
+- Google Colab (T4 GPU), Google Drive
 
-### Mobile Development
-- **Language**: Kotlin 1.9.22
-- **SDK**: Android API 24-35
-- **IDE**: Android Studio (latest)
-- **UI**: Material Components 3
-- **Camera**: CameraX 1.3.1
-- **Image Loading**: Glide 4.16.0
-
-### Data & Infrastructure
-- **Dataset**: HAM10000 (Harvard Dataverse)
-- **Storage**: Google Drive
-- **Version Control**: Git, GitHub
-- **Documentation**: Markdown, Jupyter Notebooks
+### Mobile development
+- Kotlin, Android SDK (minimum API 24, target API 34)
+- TensorFlow Lite 2.14.0
+- Material Components
 
 ---
 
 ## Academic Context
 
-**Author**: Dana Harper  
-**Degree**: BSCS and CS Master's Candidate 
-**Institution**: California State University Channel Islands   
-**Focus Areas**: Machine Learning, Computer Vision, Mobile Computing    
-**Project Type**: Demonstration of ML engineering and software development skills    
-**Skills Demonstrated**:  
-- End-to-end machine learning pipeline development
-- Research methodology and experimental design
-- Software engineering best practices
-- Mobile application development
-- Technical documentation and communication
+**Author:** Dana Harper
+**Education:** B.S. and M.S. in Computer Science, California State University Channel Islands
+**Background:** built after graduate coursework in Advanced Software Engineering and Neural Networks
+**Purpose:** a demonstration of machine learning engineering, research methodology and mobile development
 
 ---
 
 ## References & Resources
 
 ### Dataset
-- Tschandl, P., Rosendahl, C. & Kittler, H. *The HAM10000 dataset, a large collection of multi-source dermatoscopic images of common pigmented skin lesions.* Scientific Data 5, 180161 (2018). [DOI: 10.1038/sdata.2018.161](https://doi.org/10.1038/sdata.2018.161)
+- Tschandl, P., Rosendahl, C. & Kittler, H. *The HAM10000 dataset, a large collection of multi-source dermatoscopic images of common pigmented skin lesions.* Scientific Data 5, 180161 (2018). [doi:10.1038/sdata.2018.161](https://doi.org/10.1038/sdata.2018.161)
 
-### Architecture
-- Sandler, M., Howard, A., Zhu, M., Zhmoginov, A. & Chen, L. *MobileNetV2: Inverted Residuals and Linear Bottlenecks.* CVPR (2018).
+### Architectures
+- Sandler, M. et al. *MobileNetV2: Inverted Residuals and Linear Bottlenecks.* CVPR (2018).
+- Howard, A. et al. *Searching for MobileNetV3.* ICCV (2019).
 
-### Frameworks
-- [TensorFlow Documentation](https://www.tensorflow.org/api_docs)
-- [TensorFlow Lite Guide](https://www.tensorflow.org/lite/guide)
-- [Android Developers Documentation](https://developer.android.com/docs)
-- [Kotlin Language Reference](https://kotlinlang.org/docs/reference/)
+### Methods
+- Wen, Lin & Lee. *Benchmarking Deep Learning Protocols in Dermoscopic Skin-Cancer Classification: Performance Sensitivity and the Limits of Grad-CAM in Auditing Data Leakage.* Diagnostics 16(23), 3912 (2026). [doi:10.3390/diagnostics16233912](https://doi.org/10.3390/diagnostics16233912)
+- Perez, F. et al. *Data Augmentation for Skin Lesion Analysis.* ISIC Skin Image Analysis Workshop (2018). [doi:10.1007/978-3-030-01201-4_33](https://doi.org/10.1007/978-3-030-01201-4_33)
 
-### Related Work
+### Related work
 - Esteva, A. et al. *Dermatologist-level classification of skin cancer with deep neural networks.* Nature 542, 115–118 (2017).
-- Haenssle, H. A. et al. *Man against machine: diagnostic performance of a deep learning convolutional neural network for dermoscopic melanoma recognition.* Annals of Oncology 29.8, 1836-1842 (2018).
+- Haenssle, H. A. et al. *Man against machine: diagnostic performance of a deep learning convolutional neural network for dermoscopic melanoma recognition.* Annals of Oncology 29(8), 1836–1842 (2018).
 
 ---
 
 ## License & Disclaimer
 
 ### License
-This project is open source and available under the [MIT License](LICENSE). The HAM10000 dataset is available under Creative Commons Attribution-NonCommercial 4.0 International License.
+This project is available under the [MIT License](LICENSE). The HAM10000 dataset is licensed separately under Creative Commons Attribution-NonCommercial 4.0.
 
-### Medical Disclaimer
- **IMPORTANT**: This application is a **software engineering demonstration** and **NOT a medical diagnostic tool**.
+### Medical disclaimer
+**This application is a software engineering demonstration, not a medical diagnostic tool.**
 
-- **Not FDA approved** or clinically validated
-- **Not intended for medical diagnosis**, treatment, or clinical decision-making
-- **Always consult qualified dermatologists** or healthcare providers for skin concerns
-- Designed to showcase ML engineering skills, not to replace professional medical evaluation
+- It is not FDA-cleared or clinically validated.
+- It must not be used for diagnosis, treatment or any decision about someone's health.
+- Anyone concerned about a skin lesion should see a dermatologist or other qualified clinician.
 
-**Liability**: The author assumes no liability for any medical decisions made based on this application's output.
+The author accepts no liability for decisions made on the basis of this application's output.
 
 ---
 
-## Contact & Collaboration
+## Contact
 
-**GitHub**: [@danaharper151](https://github.com/danaharper151)  
-**Project Repository**: [github.com/danaharper151/Classify](https://github.com/danaharper151/Classify)
+**GitHub:** [@danaharper151](https://github.com/danaharper151)
+**Repository:** [github.com/danaharper151/Classify](https://github.com/danaharper151/Classify)
 
-**Interested in collaboration or have questions?** Open an issue on GitHub or reach out for discussion about:
-- Machine learning methodology
-- Mobile ML deployment strategies
-- Class imbalance handling techniques
-- Transfer learning for medical imaging
-- Software engineering best practices
+Questions and suggestions are welcome through GitHub issues.
 
 ---
 
 ## Acknowledgments
 
-- Harvard Dataverse for the HAM10000 dataset, providing high-quality dermatoscopic images for research
-- TensorFlow and Keras teams for accessible deep learning frameworks
-- Google Colab for free GPU resources enabling model training
-- Android development community for comprehensive documentation and libraries  
-- Anthropic Claude Sonnet 4.5 for build assistance  
+- The authors of HAM10000 and the Harvard Dataverse, for making the dataset available
+- The TensorFlow and Keras teams
+- Google Colab, for GPU time
+- Anthropic's Claude, for build and analysis assistance
 
 ---
 
-**Version**: 2.0  
-**Last Updated**: March 2026  
-**Build Status**: Production Ready  
-**Model Performance**: 86.8% Accuracy | 91.2% Recall | 94.3% AUC
+**Version:** 3.0
+**Last updated:** December 2026
